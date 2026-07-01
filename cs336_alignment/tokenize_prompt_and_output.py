@@ -1,4 +1,3 @@
-from tests.conftest import input_ids
 from transformers import PreTrainedTokenizerBase
 import torch
 
@@ -35,6 +34,5 @@ def tokenize_prompt_and_output(
         "labels": torch.tensor(labels, dtype=torch.long),
         "response_mask": torch.tensor(response_mask, dtype=torch.long),
     }
-
 
 

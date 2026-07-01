@@ -48,6 +48,17 @@
 ```sh
 uv run pytest -q
 ```
+
+标准 on-policy GRPO 实验脚本：
+
+```sh
+.venv/bin/python -m cs336_alignment.train_grpo \
+  --model_id allenai/OLMo-2-0425-1B \
+  --prompt_path cs336_alignment/prompts/r1_zero.prompt \
+  --train_path data/gsm8k/train.jsonl \
+  --val_path data/gsm8k/test.jsonl
+```
+
 ## 目录文件说明
 
 | 文件 | 职责 |
@@ -60,6 +71,7 @@ uv run pytest -q
 | `cs336_alignment/compute_policy_gradient_loss_on_policy.py` | 计算 policy gradient loss |
 | `cs336_alignment/aggregate_loss_across_microbatch_sequence.py` | 聚合 microbatch loss |
 | `cs336_alignment/grpo_train_step_standard_on_policy.py` | 执行一个 GRPO 训练步 |
+| `cs336_alignment/train_grpo.py` | 运行标准 on-policy GRPO 实验脚本 |
 | `cs336_alignment/masked_normalize.py` | 按 mask 求和并归一化 |
 | `cs336_alignment/sft_microbatch_train_step.py` | 执行 SFT microbatch 反向传播 |
 | `cs336_alignment/packed_sft_dataset.py` | 构造 packed SFT dataset |

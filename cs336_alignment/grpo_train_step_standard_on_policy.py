@@ -30,26 +30,39 @@ def grpo_train_step(
     normalization_constant: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
     metadata = {}
+    model_device = next(model.parameters()).device
     tokenize_output = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
-    input_ids = tokenize_output["input_ids"]
-    labels = tokenize_output["labels"]
-    response_mask = tokenize_output["response_mask"]
+    input_ids = tokenize_output["input_ids"].to(model_device)
+    labels = tokenize_output["labels"].to(model_device)
+    response_mask = tokenize_output["response_mask"].to(model_device)
 
     raw_rewards, metadata1 = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
     advantages, metadata2 = compute_group_normalized_rewards(raw_rewards, group_size, baseline, advantage_eps, advantage_normalizer)
+    advantages = advantages.to(model_device)
+    if old_log_probs is not None:
+        old_log_probs = old_log_probs.to(model_device)
     metadata.update(metadata1)
     metadata.update(metadata2)
     
+    if len(input_ids) % gradient_accumulation_steps != 0:
+        raise ValueError("rollout batch size must be divisible by gradient_accumulation_steps")
+
     batch_size = len(input_ids) // gradient_accumulation_steps
     optimizer.zero_grad()
     total_loss = torch.tensor(0.0, device=input_ids.device)
+    entropy_sum = torch.tensor(0.0, device=input_ids.device)
+    entropy_count = torch.tensor(0.0, device=input_ids.device)
     for i in range(0, len(input_ids), batch_size):  
         inputs_batch = input_ids[i:i+batch_size]
         labels_batch = labels[i:i+batch_size]
         advantages_batch = advantages[i:i+batch_size]
         mask_batch = response_mask[i: i+batch_size]
         old_log_probs_batch = old_log_probs[i:i+batch_size] if old_log_probs is not None else None
-        log_probs = get_response_log_probs(model, inputs_batch, labels_batch)["log_probs"]
+        log_prob_output = get_response_log_probs(model, inputs_batch, labels_batch, return_token_entropy=True)
+        log_probs = log_prob_output["log_probs"]
+        token_entropy = log_prob_output["token_entropy"]
+        entropy_sum += (token_entropy * mask_batch).sum().detach()
+        entropy_count += mask_batch.sum().detach()
         per_token_policy_gradient_loss, metadata3 = compute_policy_gradient_loss(advantages_batch, log_probs, importance_reweighting_method, old_log_probs_batch, cliprange, mask_batch)
         loss_batch = aggregate_loss_across_microbatch(per_token_policy_gradient_loss, mask_batch, loss_normalization, normalization_constant)
         total_loss += loss_batch.detach()
@@ -74,6 +87,8 @@ def grpo_train_step(
     if max_grad_norm is not None:
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         metadata["grad_norm"] = grad_norm
+    if entropy_count.item() > 0:
+        metadata["mean_token_entropy"] = entropy_sum / entropy_count
     optimizer.step()
     optimizer.zero_grad()
     return loss, metadata
