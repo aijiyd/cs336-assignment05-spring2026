@@ -59,6 +59,17 @@ uv run pytest -q
   --val_path data/gsm8k/test.jsonl
 ```
 
+off-policy GRPO 实验示例：
+
+```sh
+.venv/bin/python -m cs336_alignment.train_grpo \
+  --training_mode off_policy \
+  --train_batch_size 8 \
+  --gradient_accumulation_steps 1 \
+  --importance_reweighting_method grpo \
+  --cliprange 0.2
+```
+
 ## 目录文件说明
 
 | 文件 | 职责 |

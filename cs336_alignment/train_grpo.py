@@ -10,12 +10,14 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
 from cs336_alignment.drgrpo_grader import r1_zero_reward_fn
+from cs336_alignment.get_response_log_probs import get_response_log_probs
 from cs336_alignment.grpo_train_step_standard_on_policy import grpo_train_step
+from cs336_alignment.tokenize_prompt_and_output import tokenize_prompt_and_output
 from cs336_alignment.vllm_utils import VLLMServer
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run standard on-policy GRPO on GSM8K.")
+    parser = argparse.ArgumentParser(description="Run GRPO on GSM8K.")
     parser.add_argument("--model_id", type=str, default="allenai/OLMo-2-0425-1B")
     parser.add_argument("--train_path", type=str, default="data/gsm8k/train.jsonl")
     parser.add_argument("--val_path", type=str, default="data/gsm8k/test.jsonl")
@@ -33,6 +35,14 @@ def main() -> None:
     parser.add_argument("--train_batch_size", type=int, default=256)
     parser.add_argument("--group_size", type=int, default=8)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=32)
+    parser.add_argument("--training_mode", type=str, choices=["on_policy", "off_policy"], default="on_policy")
+    parser.add_argument(
+        "--importance_reweighting_method",
+        type=str,
+        choices=["none", "noclip", "grpo", "gspo"],
+        default="none",
+    )
+    parser.add_argument("--cliprange", type=float, default=None)
 
     parser.add_argument("--learning_rate", type=float, default=1e-5)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -52,13 +62,22 @@ def main() -> None:
     parser.add_argument("--wandb_entity", type=str, default=None)
     args = parser.parse_args()
 
-    # 1. 先检查标准 on-policy GRPO 的关键约束，参数不对就尽早报错。
-    if args.rollout_batch_size != args.train_batch_size:
+    # 1. 先检查 GRPO 的关键约束，参数不对就尽早报错。
+    if args.training_mode == "on_policy" and args.rollout_batch_size != args.train_batch_size:
         raise ValueError("standard on-policy GRPO requires rollout_batch_size == train_batch_size")
     if args.rollout_batch_size % args.group_size != 0:
         raise ValueError("rollout_batch_size must be divisible by group_size")
+    if args.train_batch_size % args.group_size != 0:
+        raise ValueError("train_batch_size must be divisible by group_size")
+    if args.rollout_batch_size % args.train_batch_size != 0:
+        raise ValueError("rollout_batch_size must be divisible by train_batch_size")
     if args.train_batch_size % args.gradient_accumulation_steps != 0:
         raise ValueError("train_batch_size must be divisible by gradient_accumulation_steps")
+    if args.training_mode == "on_policy" and args.importance_reweighting_method != "none":
+        raise ValueError("on-policy GRPO must use importance_reweighting_method='none'")
+    if args.training_mode == "off_policy" and args.importance_reweighting_method in {"grpo", "gspo"}:
+        if args.cliprange is None:
+            raise ValueError("cliprange is required for off-policy clipped importance reweighting")
 
     # 2. 固定随机种子，保证同一配置下的数据抽样尽量可复现。
     random.seed(args.seed)
@@ -96,7 +115,7 @@ def main() -> None:
 
     # 4. 读取 r1_zero prompt 模板，并准备输出目录。
     prompt_template = Path(args.prompt_path).read_text(encoding="utf-8")
-    run_name = args.run_name or f"standard_on_policy_seed{args.seed}_lr{args.learning_rate:g}"
+    run_name = args.run_name or f"{args.training_mode}_seed{args.seed}_lr{args.learning_rate:g}_{args.importance_reweighting_method}"
     run_dir = Path(args.output_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = run_dir / "metrics.jsonl"
@@ -179,43 +198,108 @@ def main() -> None:
             )
             rollout_responses = [completion.text for completion in completions]
 
-            # 12. 对同一批 on-policy rollout 做一次 GRPO 更新。
-            policy.train()
-            loss, train_metadata = grpo_train_step(
-                model=policy,
-                tokenizer=tokenizer,
-                optimizer=optimizer,
-                gradient_accumulation_steps=args.gradient_accumulation_steps,
-                max_grad_norm=args.max_grad_norm,
-                reward_fn=r1_zero_reward_fn,
-                repeated_prompts=repeated_prompts,
-                rollout_responses=rollout_responses,
-                repeated_ground_truths=repeated_answers,
-                group_size=args.group_size,
-                baseline="mean",
-                advantage_normalizer="std",
-                importance_reweighting_method="none",
-                old_log_probs=None,
-                cliprange=None,
-                loss_normalization="sequence",
-                normalization_constant=None,
-            )
+            # 12. on-policy 部分：rollout_batch_size 等于 train_batch_size，只对当前 rollout 做一次更新。
+            train_losses = []
+            train_metadata_list = []
+            if args.training_mode == "on_policy":
+                policy.train()
+                loss, train_metadata = grpo_train_step(
+                    model=policy,
+                    tokenizer=tokenizer,
+                    optimizer=optimizer,
+                    gradient_accumulation_steps=args.gradient_accumulation_steps,
+                    max_grad_norm=args.max_grad_norm,
+                    reward_fn=r1_zero_reward_fn,
+                    repeated_prompts=repeated_prompts,
+                    rollout_responses=rollout_responses,
+                    repeated_ground_truths=repeated_answers,
+                    group_size=args.group_size,
+                    baseline="mean",
+                    advantage_normalizer="std",
+                    importance_reweighting_method="none",
+                    old_log_probs=None,
+                    cliprange=None,
+                    loss_normalization="sequence",
+                    normalization_constant=None,
+                )
+                train_losses.append(loss.detach())
+                train_metadata_list.append(train_metadata)
 
-            # 13. 整理训练指标，所有 tensor 都转成普通数字，方便 jsonl 和 wandb 记录。
+            # 13. off-policy 部分：同一批 rollout 固定不变，切成多个 train batch 连续更新策略。
+            else:
+                old_log_probs_by_chunk: list[torch.Tensor | None] = []
+
+                # off-policy 关键步骤：如果使用重要性重加权，必须先用“生成 rollout 的旧策略”计算 old_log_probs。
+                if args.importance_reweighting_method != "none":
+                    policy.eval()
+                    with torch.no_grad():
+                        for start in range(0, args.rollout_batch_size, args.train_batch_size):
+                            end = start + args.train_batch_size
+                            tokenized_chunk = tokenize_prompt_and_output(
+                                repeated_prompts[start:end],
+                                rollout_responses[start:end],
+                                tokenizer,
+                            )
+                            old_input_ids = tokenized_chunk["input_ids"].to(args.policy_device)
+                            old_labels = tokenized_chunk["labels"].to(args.policy_device)
+                            old_log_probs = get_response_log_probs(policy, old_input_ids, old_labels)["log_probs"]
+                            old_log_probs_by_chunk.append(old_log_probs.detach().cpu())
+                else:
+                    old_log_probs_by_chunk = [None] * (args.rollout_batch_size // args.train_batch_size)
+
+                # off-policy 训练步骤：每个小 train batch 都来自同一个旧 rollout batch。
+                for chunk_idx, start in enumerate(range(0, args.rollout_batch_size, args.train_batch_size)):
+                    end = start + args.train_batch_size
+                    policy.train()
+                    loss, train_metadata = grpo_train_step(
+                        model=policy,
+                        tokenizer=tokenizer,
+                        optimizer=optimizer,
+                        gradient_accumulation_steps=args.gradient_accumulation_steps,
+                        max_grad_norm=args.max_grad_norm,
+                        reward_fn=r1_zero_reward_fn,
+                        repeated_prompts=repeated_prompts[start:end],
+                        rollout_responses=rollout_responses[start:end],
+                        repeated_ground_truths=repeated_answers[start:end],
+                        group_size=args.group_size,
+                        baseline="mean",
+                        advantage_normalizer="std",
+                        importance_reweighting_method=args.importance_reweighting_method,
+                        old_log_probs=old_log_probs_by_chunk[chunk_idx],
+                        cliprange=args.cliprange,
+                        loss_normalization="sequence",
+                        normalization_constant=None,
+                    )
+                    train_losses.append(loss.detach())
+                    train_metadata_list.append(train_metadata)
+
+            # 14. 整理训练指标，所有 tensor 都转成普通数字，方便 jsonl 和 wandb 记录。
             response_token_lengths = [len(completion.token_ids) for completion in completions]
             metrics = {
                 "step": step,
-                "loss": float(loss.detach().cpu()),
-                "train_reward": float(train_metadata["mean_reward"]),
-                "train_format_reward": float(train_metadata["mean_format_reward"]),
-                "train_answer_reward": float(train_metadata["mean_answer_reward"]),
+                "training_mode": args.training_mode,
+                "importance_reweighting_method": args.importance_reweighting_method,
+                "policy_updates_per_rollout": len(train_losses),
+                "loss": sum(float(loss.cpu()) for loss in train_losses) / len(train_losses),
+                "train_reward": sum(float(item["mean_reward"]) for item in train_metadata_list)
+                / len(train_metadata_list),
+                "train_format_reward": sum(float(item["mean_format_reward"]) for item in train_metadata_list)
+                / len(train_metadata_list),
+                "train_answer_reward": sum(float(item["mean_answer_reward"]) for item in train_metadata_list)
+                / len(train_metadata_list),
                 "train_avg_response_tokens": sum(response_token_lengths) / len(response_token_lengths),
             }
-            for key, value in train_metadata.items():
+            metric_keys = set().union(*(item.keys() for item in train_metadata_list))
+            for key in metric_keys:
                 if key not in {"mean_reward", "mean_format_reward", "mean_answer_reward"}:
-                    metrics[key] = float(value.detach().cpu()) if torch.is_tensor(value) else float(value)
+                    values = []
+                    for item in train_metadata_list:
+                        if key in item:
+                            value = item[key]
+                            values.append(float(value.detach().cpu()) if torch.is_tensor(value) else float(value))
+                    metrics[key] = sum(values) / len(values)
 
-            # 14. 定期同步新权重到 vLLM，并在验证集上看 reward 是否上升。
+            # 15. 定期同步新权重到 vLLM，并在验证集上看 reward 是否上升。
             if step == 1 or step % args.eval_every == 0:
                 server.sync_policy_weights(policy)
                 val_prompts = [
@@ -250,7 +334,7 @@ def main() -> None:
                     }
                 )
 
-            # 15. 定期保存少量训练 rollout，后面可以人工检查回答是否变得更合理。
+            # 16. 定期保存少量训练 rollout，后面可以人工检查回答是否变得更合理。
             if step == 1 or step % args.log_rollouts_every == 0:
                 with open(rollouts_path, "a", encoding="utf-8") as f:
                     for idx in range(min(8, len(rollout_responses))):
@@ -268,7 +352,7 @@ def main() -> None:
                             + "\n"
                         )
 
-            # 16. 写本地指标、打印指标，并按需同步到 wandb。
+            # 17. 写本地指标、打印指标，并按需同步到 wandb。
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(metrics, ensure_ascii=False) + "\n")
             print(json.dumps(metrics, ensure_ascii=False), flush=True)
@@ -276,7 +360,7 @@ def main() -> None:
                 wandb_run.log(metrics, step=step)
 
     finally:
-        # 17. 无论训练是否中断，都关闭 vLLM 进程和 wandb run。
+        # 18. 无论训练是否中断，都关闭 vLLM 进程和 wandb run。
         server.stop()
         if wandb_run is not None:
             wandb_run.finish()

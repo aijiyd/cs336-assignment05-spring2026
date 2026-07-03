@@ -52,6 +52,8 @@ def grpo_train_step(
     total_loss = torch.tensor(0.0, device=input_ids.device)
     entropy_sum = torch.tensor(0.0, device=input_ids.device)
     entropy_count = torch.tensor(0.0, device=input_ids.device)
+    clip_fraction_sum = torch.tensor(0.0, device=input_ids.device)
+    clip_fraction_count = 0
     for i in range(0, len(input_ids), batch_size):  
         inputs_batch = input_ids[i:i+batch_size]
         labels_batch = labels[i:i+batch_size]
@@ -75,7 +77,10 @@ def grpo_train_step(
             raise ValueError(f"Unknown loss_normalization: {loss_normalization}")
 
         loss_for_backward.backward()
-        metadata.update(metadata3)
+        if "clip_fraction" in metadata3:
+            clip_fraction_sum += metadata3["clip_fraction"].detach()
+            clip_fraction_count += 1
+        metadata.update({key: value for key, value in metadata3.items() if key != "clip_fraction"})
         
     if loss_normalization == "sequence":
         loss = total_loss / gradient_accumulation_steps
@@ -89,6 +94,8 @@ def grpo_train_step(
         metadata["grad_norm"] = grad_norm
     if entropy_count.item() > 0:
         metadata["mean_token_entropy"] = entropy_sum / entropy_count
+    if clip_fraction_count > 0:
+        metadata["clip_fraction"] = clip_fraction_sum / clip_fraction_count
     optimizer.step()
     optimizer.zero_grad()
     return loss, metadata
